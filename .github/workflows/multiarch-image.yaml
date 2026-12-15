@@ -1,0 +1,88 @@
+name: multiarch-image
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release tag to build (default latest)
+        required: false
+  push:
+    branches: [main]
+    paths: [.github/workflows/multiarch-image.yaml]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  UPSTREAM: oracle/oci-secrets-store-csi-driver-provider
+  IMAGE: ghcr.io/ramoncollazo/oci-secrets-store-csi-driver-provider
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$(gh api "repos/${UPSTREAM}/releases/latest" --jq .tag_name)}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag: $tag"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - id: check
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${GITHUB_ACTOR,,}" --password-stdin
+          raw="$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --raw 2>/dev/null || true)"
+          if grep -q '"arm64"' <<< "$raw"; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.plan.outputs.tag }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and push
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${GITHUB_ACTOR,,}" --password-stdin
+          docker buildx build --platform "linux/${{ matrix.arch }}" \
+            --provenance=false \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            -f build/Dockerfile -t "${IMAGE}:${TAG}-${{ matrix.arch }}" --push .
+
+  manifest:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${GITHUB_ACTOR,,}" --password-stdin
+          docker buildx imagetools create -t "${IMAGE}:${TAG}" "${IMAGE}:${TAG}-amd64" "${IMAGE}:${TAG}-arm64"
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"
